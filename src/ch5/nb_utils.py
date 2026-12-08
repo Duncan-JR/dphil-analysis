@@ -614,7 +614,7 @@ class DatingJob:
     cache: pathlib.Path
     dataset: dict
     run: dict | None
-    benchmark_tree: pathlib.Path
+    benchmark_tree: pathlib.Path | None
     settings: dict
 
     @property
@@ -629,7 +629,9 @@ class DatingJob:
         suffix = (
             "full_hmm"
             if self.run is None
-            else f"af_{self.run['af_cutoff']}_kb_{self.run['min_region_size_kb']}"
+            else self.run.get(
+                "method", f"af_{self.run['af_cutoff']}_kb_{self.run['min_region_size_kb']}"
+            )
         )
         return f"{self.dataset['name']}_{suffix}"
 
@@ -637,7 +639,7 @@ class DatingJob:
     def labels(self) -> dict:
         return {
             "dataset": self.dataset["name"],
-            "method": "full_hmm" if self.run is None else "greedy",
+            "method": "full_hmm" if self.run is None else self.run.get("method", "greedy"),
             "af_cutoff": None if self.run is None else self.run["af_cutoff"],
             "min_region_size_kb": None
             if self.run is None
@@ -670,25 +672,27 @@ def perf_scaling_path_fingerprint(ts: tskit.TreeSequence) -> str:
 
 def perf_scaling_date_tree(job: DatingJob) -> dict:
     """Check the timed/diagnostic outputs agree, then date only their saved sites."""
-    stamp = signature(
-        [job.raw_path, job.benchmark_tree], job.settings, perf_scaling_date_tree
-    )
+    inputs = [job.raw_path]
+    if job.benchmark_tree is not None:
+        inputs.append(job.benchmark_tree)
+    stamp = signature(inputs, job.settings, perf_scaling_date_tree)
     output = job.cache / "dated_args" / f"{job.key}.csv"
     tree_path = output.with_suffix(".trees")
     cached = read_cached(output, stamp)
     if cached is not None and tree_path.exists():
         return cached.iloc[0].to_dict()
     raw = tszip.load(job.raw_path)
-    fingerprint = perf_scaling_path_fingerprint(raw)
-    timed = tszip.load(job.benchmark_tree)
-    assert fingerprint == perf_scaling_path_fingerprint(timed), job.key
-    del timed
+    checked = job.benchmark_tree is not None
+    if checked:
+        timed = tszip.load(job.benchmark_tree)
+        assert perf_scaling_path_fingerprint(raw) == perf_scaling_path_fingerprint(timed), job.key
+        del timed
     counts = {
         "num_edges": raw.num_edges,
         "num_trees": raw.num_trees,
         "raw_sites": raw.num_sites,
         "num_haplotypes": raw.num_samples,
-        "benchmark_paths_identical": True,
+        "benchmark_paths_identical": True if checked else None,
     }
     settings = job.settings["dating"]
     processed = tsinfer.post_process(raw, **settings["post_process"])
@@ -719,8 +723,11 @@ def perf_scaling_date_all(config: dict) -> pd.DataFrame:
     runs = pd.read_csv(performance_root / "runs.csv")
     jobs = []
     settings = {key: config[key] for key in ["mutation_rate", "dating"]}
+    tree_cache = config.get("dating_cache_dir", config["cache_dir"])
     for dataset in config["manifest"]["datasets"]:
-        for run in [None, *dataset["runs"]]:
+        replacement = config.get("greedy_dating_replacements", {}).get(dataset["name"])
+        archived_runs = [None, *dataset["runs"]] if replacement is None else [None]
+        for run in archived_runs:
             selected = runs.dataset.eq(dataset["name"])
             if run is None:
                 selected &= runs.method.eq("full_hmm")
@@ -736,13 +743,17 @@ def perf_scaling_date_all(config: dict) -> pd.DataFrame:
             jobs.append(
                 DatingJob(
                     config["data_dir"],
-                    config["cache_dir"],
+                    tree_cache,
                     dataset,
                     run,
                     benchmark_tree,
                     settings,
                 )
             )
+        if replacement is not None:
+            run = {**dataset["runs"][0], **replacement}
+            job = DatingJob(config["data_dir"], tree_cache, dataset, run, None, settings)
+            jobs.append(job)
     workers = config["workers"]
     if workers is None:
         workers = min(multiprocessing.cpu_count(), len(jobs))
@@ -7346,6 +7357,9 @@ class ConditioningReviewJob:
     root: pathlib.Path
     cache: pathlib.Path
     dataset: dict
+    include_region_mismatches: bool = False
+    greedy_tree: pathlib.Path | None = None
+    partition_path: pathlib.Path | None = None
 
 
 def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
@@ -7358,18 +7372,33 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
     """
     dataset = job.dataset
     cases = {"full_hmm": dataset["full_hmm"], "greedy": dataset["runs"][0]["stitched"]}
+    if job.greedy_tree is not None:
+        cases["greedy"] = job.greedy_tree
     paths = [job.root / path for path in cases.values()]
     native_path = job.root / dataset["native_config"]
     settings = tomllib.loads(native_path.read_text())["match"]["sources"]["samples"]
     map_path = job.root / dataset["recombination_map"]
-    stamp = signature(
-        [*paths, native_path, map_path], settings, conditioning_review_path_scores
-    )
+    reference_path = job.root / dataset["reference"]
+    score_inputs = [*paths, native_path, map_path]
+    mask = None
+    if job.partition_path is not None:
+        score_inputs.append(reference_path)
+    if job.include_region_mismatches or job.partition_path is not None:
+        mask_path = job.partition_path
+        if mask_path is None:
+            mask_path = job.root / dataset["runs"][0]["mask"]
+        score_inputs.append(mask_path)
+        with np.load(mask_path) as saved:
+            mask = dict(saved)
+    score_settings = settings
+    if job.partition_path is not None:
+        score_settings = {**settings, "interval_conditioned": True, "methods": list(cases)}
+    stamp = signature(score_inputs, score_settings, conditioning_review_path_scores)
     output = job.cache / "path_scores" / f"{dataset['name']}.csv"
     cached = read_cached(output, stamp)
     if cached is not None:
         return cached
-    reference = tszip.load(job.root / dataset["reference"])
+    reference = tszip.load(reference_path)
     positions = reference.sites_position
     recombination = tsinfer.matching.recombination_probabilities(map_path, positions)
     recombination[1:] = np.maximum(recombination[1:], settings.get("recombination_floor", 0))
@@ -7380,12 +7409,37 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
     log_switch_odds = np.zeros(len(positions))
     with np.errstate(divide="ignore"):
         log_switch_odds[1:] = np.log(switch_odds)
+    if job.partition_path is not None:
+        intervals = np.asarray(reference.metadata["sequence_intervals"])
+        boundaries = np.searchsorted(positions, intervals.ravel())
+        log_switch_odds[boundaries[boundaries < len(positions)]] = 0
     mu = settings["mismatch"]
     mismatch_log_odds = np.log(mu / (1 - mu))
+    if mask is not None:
+        assert mask["num_sites"] == len(positions)
+        mask_row = {
+            (sample_id, ploidy): index
+            for index, (sample_id, ploidy) in enumerate(
+                zip(mask["sample_id"], mask["ploidy_index"], strict=True)
+            )
+        }
+        assert len(mask_row) == len(dataset["cohort"])
     rows = []
+    full_paths = {}
     for method, relative in cases.items():
         ts = tszip.load(job.root / relative)
         np.testing.assert_array_equal(ts.sites_position, positions)
+        if job.partition_path is not None:
+            reference_nodes = reference.tables.nodes
+            nodes = ts.tables.nodes
+            num_reference_nodes = reference.num_nodes
+            np.testing.assert_array_equal(nodes.time[:num_reference_nodes], reference_nodes.time)
+            np.testing.assert_array_equal(
+                nodes.metadata_offset[:num_reference_nodes + 1], reference_nodes.metadata_offset
+            )
+            np.testing.assert_array_equal(
+                nodes.metadata[:reference_nodes.metadata_offset[-1]], reference_nodes.metadata
+            )
         samples = ts.samples()
         sample_mask = np.zeros(ts.num_nodes, dtype=bool)
         sample_mask[samples] = True
@@ -7395,6 +7449,8 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
         mutation_keys = terminal_nodes.astype(np.int64) * ts.num_sites + terminal_sites
         assert len(np.unique(mutation_keys)) == len(mutation_keys)
         mutations = np.bincount(terminal_nodes, minlength=ts.num_nodes)
+        if mask is not None:
+            sorted_keys = np.sort(mutation_keys)
         sample_edges = np.flatnonzero(sample_mask[ts.edges_child])
         order = np.lexsort((ts.edges_left[sample_edges], ts.edges_child[sample_edges]))
         sample_edges = sample_edges[order]
@@ -7418,6 +7474,44 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
             metadata = ts.node(node).metadata
             switch_term = float(log_switch_odds[switch_sites].sum())
             mismatch_term = int(mutations[node]) * mismatch_log_odds
+            region_counts = {}
+            if mask is not None:
+                index = mask_row[(metadata["sample_id"], metadata["ploidy_index"])]
+                first, last = mask["offsets"][index:index + 2]
+                starts = mask["left_site_index"][first:last]
+                ends = mask["right_site_index"][first:last]
+                assert starts[0] == 0 and ends[-1] == ts.num_sites
+                np.testing.assert_array_equal(starts[1:], ends[:-1])
+                first_key = node * ts.num_sites
+                lower = np.searchsorted(sorted_keys, first_key)
+                upper = np.searchsorted(sorted_keys, first_key + ts.num_sites)
+                sites = sorted_keys[lower:upper] - first_key
+                interval = np.searchsorted(ends, sites, side="right")
+                gap_mismatches = np.count_nonzero(mask["is_gap"][first:last][interval])
+                region_counts = {
+                    "gap_mismatches": gap_mismatches,
+                    "focal_mismatches": len(sites) - gap_mismatches,
+                }
+                if job.partition_path is not None:
+                    in_gap = mask["is_gap"][first:last]
+                    before = in_gap[np.searchsorted(ends, switch_sites - 1, side="right")]
+                    after = in_gap[np.searchsorted(ends, switch_sites, side="right")]
+                    focal_sites = (ends - starts)[~in_gap].sum()
+                    region_counts.update(
+                        focal_switches=np.count_nonzero(~before & ~after),
+                        gap_switches=np.count_nonzero(before & after),
+                        seam_switches=np.count_nonzero(before != after),
+                        focal_sites=focal_sites,
+                        inference_sites=len(positions),
+                    )
+                    assert np.all(parents < reference.num_nodes)
+                    if method == "full_hmm":
+                        full_paths[index] = (right, parents)
+                    else:
+                        full_right, full_parents = full_paths.pop(index)
+                        region_counts.update(parent_agreement_sites(
+                            full_right, full_parents, right, parents, ends, in_gap
+                        ))
             rows.append(
                 {
                     "dataset": dataset["name"],
@@ -7426,6 +7520,7 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
                     "ploidy_index": metadata["ploidy_index"],
                     "switches": len(switch_sites),
                     "sample_mutations": int(mutations[node]),
+                    **region_counts,
                     "switch_log_odds": switch_term,
                     "mismatch_log_odds": mismatch_term,
                     "log_path_odds": switch_term + mismatch_term,
@@ -7439,10 +7534,31 @@ def conditioning_review_path_scores(job: ConditioningReviewJob) -> pd.DataFrame:
     return table
 
 
+def parent_agreement_sites(
+    full_end, full_parent, greedy_end, greedy_parent, region_end, in_gap,
+) -> dict:
+    """Count equal reference parents in the common refinement of three partitions."""
+    ends = np.union1d(full_end, greedy_end)
+    ends = np.union1d(ends, region_end)
+    starts = np.r_[0, ends[:-1]]
+    full = full_parent[np.searchsorted(full_end, starts, side="right")]
+    greedy = greedy_parent[np.searchsorted(greedy_end, starts, side="right")]
+    gap = in_gap[np.searchsorted(region_end, starts, side="right")]
+    agree = full == greedy
+    widths = ends - starts
+    return dict(
+        focal_agree_sites=widths[agree & ~gap].sum(),
+        gap_agree_sites=widths[agree & gap].sum(),
+    )
+
+
 def conditioning_review_paths(config: dict) -> pd.DataFrame:
     """Join both saved paths to the same haplotype and focal/gap partition."""
     jobs = [
-        ConditioningReviewJob(config["data_dir"], config["cache_dir"], dataset)
+        ConditioningReviewJob(
+            config["data_dir"], config["cache_dir"], dataset,
+            include_region_mismatches=config.get("include_region_mismatches", False),
+        )
         for dataset in config["manifest"]["datasets"]
     ]
     workers = config["workers"]
@@ -7518,15 +7634,21 @@ def conditioning_path_baseline(job: ConditioningReviewJob) -> dict:
     rows = np.searchsorted(source_positions, positions)
     np.testing.assert_array_equal(source_positions[rows], positions)
     calls = source["call_genotype"]
-    assert np.prod(calls.shape[1:]) == n == len(dataset["cohort"])
+    source_ids = pd.Index(source["sample_id"][:].tolist())
+    cohort = pd.DataFrame(dataset["cohort"])
+    selected_ids = cohort.sample_id.unique()
+    sample_indices = source_ids.get_indexer(selected_ids)
+    assert (sample_indices >= 0).all()
+    assert len(sample_indices) * calls.shape[2] == n == len(cohort)
+    sample_indices.sort()
     chunk_size = calls.chunks[0]
     observed_calls = 0
     for chunk in np.unique(rows // chunk_size):
         start = int(chunk * chunk_size)
         left = np.searchsorted(rows, start)
         right = np.searchsorted(rows, start + chunk_size)
-        selected = rows[left:right] - start
-        observed_calls += np.count_nonzero(calls[start:start + chunk_size][selected] >= 0)
+        genotypes = calls.oindex[rows[left:right], sample_indices, :]
+        observed_calls += np.count_nonzero(genotypes >= 0)
     match_log_weight = observed_calls / n * np.log1p(-settings["mismatch"])
     baseline = {
         "dataset": dataset["name"],
@@ -7537,8 +7659,8 @@ def conditioning_path_baseline(job: ConditioningReviewJob) -> dict:
     return baseline
 
 
-def conditioning_path_plot_summary(config, paired):
-    """Summarise each method against the common Full HMM paths."""
+def conditioning_path_baselines(config: dict) -> pd.DataFrame:
+    """Calculate mean common match/stay weights for each cohort."""
     jobs = [
         ConditioningReviewJob(config["data_dir"], config["cache_dir"], dataset)
         for dataset in config["manifest"]["datasets"]
@@ -7549,8 +7671,12 @@ def conditioning_path_plot_summary(config, paired):
     with cf.ProcessPoolExecutor(
         max_workers=workers, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
-        baselines = pd.DataFrame(pool.map(conditioning_path_baseline, jobs))
+        return pd.DataFrame(pool.map(conditioning_path_baseline, jobs))
 
+
+def conditioning_path_plot_summary(config, paired):
+    """Summarise each method against the common Full HMM paths."""
+    baselines = conditioning_path_baselines(config)
     keys = ["dataset", "sample_id", "ploidy_index"]
     full_columns = ["sample_mutations_full", "log_path_odds_full", "switches_full"]
     full = paired.loc[paired.conditioning.eq("greedy"), keys + full_columns]
@@ -8327,3 +8453,322 @@ def conditioning_arg_metrics(config: dict, control: dict) -> pd.DataFrame:
     sizes = cohort_table(config)[["dataset", "num_samples"]]
     metrics = metrics.merge(sizes, on="dataset", validate="many_to_one")
     return metrics.sort_values(["reference_method", "num_samples", "method"])
+
+
+def quebec_stage_summary(benchmark: ConditioningBenchmark) -> pd.DataFrame:
+    """Use non-overlapping wall intervals and worker CPU leaf timers."""
+    rows = []
+    for run in benchmark.runs.itertuples():
+        stages = benchmark.stages.loc[benchmark.stages.run_id.eq(run.run_id)]
+        wall = stages.set_index("stage").wall_s
+        labels = dict(dataset=run.dataset, mode=run.mode, method=run.method)
+        if run.mode == "from_reference":
+            wall_parts = {
+                "input_setup": wall["input_setup"],
+                "reference": wall.reindex(
+                    ["reference_catalog", "reference_prepare", "reference_reload"]
+                ).sum(),
+                "coordinator_matching_drain": wall["coordinator_matching_drain"],
+            }
+            remainder = run.wall_s - sum(wall_parts.values())
+            assert remainder >= 0
+            wall_parts["other"] = remainder
+            for stage, seconds in wall_parts.items():
+                rows.append(dict(labels, stage=stage, wall_s=seconds))
+        cpu = stages.loc[
+            stages.scope.eq("thread") & ~stages.inclusive
+        ].set_index("stage").thread_cpu_s
+        selected = cpu.reindex(
+            ["candidate_extension_cover", "gap_native_find_path", "assembly_output"],
+            fill_value=0,
+        )
+        for stage, seconds in selected.items():
+            rows.append(dict(labels, stage=stage, thread_cpu_s=seconds))
+        other = cpu.drop(selected.index, errors="ignore").sum()
+        rows.append(dict(labels, stage="other_worker_cpu", thread_cpu_s=other))
+    return pd.DataFrame(rows)
+
+
+def quebec_path_summary(paired: pd.DataFrame) -> pd.DataFrame:
+    """Summarise both saved paths on the same reconstructed greedy partition."""
+    rows = []
+    for dataset, group in paired.groupby("dataset", sort=False):
+        for method, switch_prefix, score_suffix in [
+            ("full_hmm", "full", "full"), ("greedy", "stitched", "greedy"),
+        ]:
+            for region in ["focal", "gap", "seam", "total"]:
+                switch_column = f"{switch_prefix}_{region}_switches"
+                if region == "total":
+                    switch_column = f"{switch_prefix}_switches"
+                mismatch_column = f"{region}_mismatches_{score_suffix}"
+                if region == "total":
+                    mismatch_column = f"sample_mutations_{score_suffix}"
+                mismatches = np.nan if region == "seam" else group[mismatch_column].mean()
+                rows.append({
+                    "dataset": dataset,
+                    "method": method,
+                    "region": region,
+                    "switches": group[switch_column].mean(),
+                    "mismatches": mismatches,
+                })
+    return pd.DataFrame(rows)
+
+
+def quebec_weight_summary(paired: pd.DataFrame, baselines: pd.DataFrame) -> pd.DataFrame:
+    """Summarise paired log weights and retain any zero-weight paths."""
+    rows = []
+    for dataset, group in paired.groupby("dataset", sort=False):
+        for method, suffix in [("full_hmm", "full"), ("greedy", "greedy")]:
+            odds = group[f"log_path_odds_{suffix}"]
+            delta = odds - group.log_path_odds_full
+            rows.append({
+                "dataset": dataset,
+                "method": method,
+                "mean_log_path_odds": odds.mean(),
+                "mean_transition_log_odds": group[f"switch_log_odds_{suffix}"].mean(),
+                "mean_emission_log_odds": group[f"mismatch_log_odds_{suffix}"].mean(),
+                "zero_weight_paths": np.isneginf(odds).sum(),
+                "median_delta_vs_full": delta.median(),
+                "mean_delta_vs_full": delta.mean(),
+            })
+    result = pd.DataFrame(rows).merge(baselines, on="dataset", validate="many_to_one")
+    result["mean_log_path_weight"] = result.mean_log_path_odds + result.baseline_log_weight
+    return result
+
+
+def quebec_boundary_paths(config: dict) -> pd.DataFrame:
+    """Score Full HMM and Greedy on the boundary-only focal partition."""
+    jobs = []
+    for dataset in config["manifest"]["datasets"]:
+        name = dataset["name"]
+        replacement = config["greedy_dating_replacements"][name]
+        jobs.append(
+            ConditioningReviewJob(
+                config["data_dir"], config["cache_dir"], dataset,
+                greedy_tree=replacement["stitched"],
+                partition_path=config["boundary_masks"][name],
+            )
+        )
+    context = multiprocessing.get_context("spawn")
+    with cf.ProcessPoolExecutor(max_workers=len(jobs), mp_context=context) as pool:
+        paths = pd.concat(pool.map(conditioning_review_path_scores, jobs), ignore_index=True)
+    keys = ["dataset", "sample_id", "ploidy_index"]
+    assert not paths.duplicated([*keys, "method"]).any()
+    for dataset in config["manifest"]["datasets"]:
+        cohort = pd.DataFrame(dataset["cohort"])
+        roster = set(zip(cohort.sample_id, cohort.ploidy_index, strict=True))
+        selected = paths.loc[paths.dataset.eq(dataset["name"])]
+        for _, frame in selected.groupby("method"):
+            assert set(zip(frame.sample_id, frame.ploidy_index, strict=True)) == roster
+    full = paths.loc[paths.method.eq("full_hmm")].set_index(keys)
+    offsets = paths.set_index(keys)[["switch_log_odds", "mismatch_log_odds"]]
+    deltas = offsets.subtract(full[offsets.columns].reindex(offsets.index))
+    paths["transition_delta"] = deltas.switch_log_odds.to_numpy()
+    paths["emission_delta"] = deltas.mismatch_log_odds.to_numpy()
+    paths["path_delta"] = paths.transition_delta + paths.emission_delta
+    paths.to_csv(config["cache_dir"] / "paired_path_diagnostics.csv", index=False)
+    return paths
+
+
+def quebec_boundary_coverage(paths: pd.DataFrame) -> pd.DataFrame:
+    """Summarise Greedy coverage on the inference-site axis."""
+    columns = ["dataset", "focal_sites", "inference_sites"]
+    greedy = paths.loc[paths.method.eq("greedy"), columns]
+    coverage = greedy.groupby("dataset", sort=False).sum().reset_index()
+    coverage["focal_percentage"] = 100 * coverage.focal_sites / coverage.inference_sites
+    return coverage
+
+
+
+def quebec_parent_agreement(paths: pd.DataFrame) -> pd.DataFrame:
+    """Pool equal-parent site counts within each focal or gap partition."""
+    selected = paths.loc[paths.method.eq("greedy")].copy()
+    selected["gap_sites"] = selected.inference_sites - selected.focal_sites
+    columns = ["focal_sites", "gap_sites", "focal_agree_sites", "gap_agree_sites"]
+    totals = selected.groupby("dataset", sort=False)[columns].sum().astype(np.int64)
+    rows = []
+    for region in ("focal", "gap"):
+        sites = totals[f"{region}_sites"]
+        agreed = totals[f"{region}_agree_sites"]
+        rows.append(pd.DataFrame({
+            "region": region,
+            "inference_sites": sites,
+            "agreed_sites": agreed,
+            "agreement_percent": 100 * agreed / sites,
+        }))
+    return pd.concat(rows).reset_index()
+
+
+def quebec_boundary_weight_summary(paths: pd.DataFrame) -> pd.DataFrame:
+    """Report component means, paired differences and any zero-weight paths."""
+    paths = paths.assign(zero_weight=np.isneginf(paths.log_path_odds))
+    group = paths.groupby(["dataset", "method"], sort=False)
+    columns = ["switch_log_odds", "mismatch_log_odds", "transition_delta",
+               "emission_delta", "path_delta"]
+    summary = group[columns].mean()
+    summary["median_path_delta"] = group.path_delta.median()
+    summary["zero_weight_paths"] = group.zero_weight.sum()
+    return summary.reset_index()
+
+
+@dataclasses.dataclass
+class ResidentBenchmark:
+    runs: pd.DataFrame
+    summary: pd.DataFrame
+    memory: pd.DataFrame
+
+
+def quebec_resident_benchmark(root, trials) -> ResidentBenchmark:
+    """Read comparable resident windows and the recorded costs around them."""
+    rows = []
+    traces = []
+    gib = 2**30
+    for dataset, trial_names in trials.items():
+        for name in trial_names:
+            trial = root / name
+            spec = json.loads((trial / "trial.json").read_text())
+            config = spec["config"]
+            report_path = trial / "result.json"
+            if not report_path.exists():
+                report_path = trial / "report.json"
+            report = json.loads(report_path.read_text())
+            run = spec["run"]
+            assert report["status"] == "ok" and run["mode"] == "resident_match"
+            window = report["window"]
+            workload = report["workload"]
+            stages = {row["stage"]: row for row in report["stages"]}
+            wall = window["wall_s"]
+            cpu = window["user_s"] + window["system_s"]
+            haplotypes = workload["matched_haplotypes"]
+            native = stages["gap_native_find_path"]["thread_cpu_s"]
+            cover = stages.get("candidate_extension_cover", {}).get("thread_cpu_s", 0)
+            assembly = stages["assembly_output"]["thread_cpu_s"]
+            other = cpu - native - cover - assembly
+            assert other >= 0
+            preload = stages["resident_sample_preload"]["wall_s"]
+            assert math.isclose(wall, stages["coordinator_matching_drain"]["wall_s"], abs_tol=0.001)
+            method = run["method"]
+            trace = pd.read_csv(trial / "memory_samples.csv")
+            trace = trace.loc[
+                trace.timestamp.between(window["start_timestamp"], window["end_timestamp"])
+                & ~trace.missing_samples & trace.observed_processes.gt(0)
+            ]
+            rows.append({
+                "dataset": dataset, "method": method, "trial": name,
+                "workers": report["actual_workers"], "sample_readers": config["sample_reader_threads"],
+                "haplotypes": haplotypes, "wall_s": wall, "haplotypes_per_s": haplotypes / wall,
+                "first_result_s": report["time_to_first_result_s"], "cpu_s": cpu,
+                "effective_cores": cpu / wall,
+                "peak_uss_gib": report.get("window_peak_private_bytes", trace.private_bytes.max()) / gib,
+                "preload_s": preload, "preload_plus_match_s": preload + wall,
+                "finalise_s": stages["finalise_output"]["wall_s"],
+                "native_search_cpu_s": native, "cover_cpu_s": cover,
+                "assembly_cpu_s": assembly, "other_cpu_s": other,
+                "focal_percent": 100 * workload["focal_sites"] / workload["domain_sites"],
+                "gap_percent": 100 * workload["gap_sites"] / workload["domain_sites"],
+                "native_windows_per_haplotype": workload["gap_calls"] / haplotypes,
+                "native_batches_per_haplotype": workload["hmm_batches"] / haplotypes,
+                "domain_sites": workload["domain_sites"],
+            })
+            traces.append(pd.DataFrame({
+                "dataset": dataset, "method": method, "trial": name,
+                "elapsed_percent": 100 * (trace.timestamp - window["start_timestamp"]) / wall,
+                "uss_gib": trace.private_bytes / gib,
+            }))
+    runs = pd.DataFrame(rows)
+    for _, frame in runs.groupby("dataset"):
+        assert set(frame.method) == {"full_hmm", "greedy"}
+        assert frame[["workers", "haplotypes", "domain_sites"]].nunique().eq(1).all()
+    summary = runs.groupby(["dataset", "method"], sort=False).median(numeric_only=True)
+    baseline = summary.xs("full_hmm", level="method")
+    summary["speedup"] = baseline.wall_s / summary.wall_s
+    summary["preload_plus_match_speedup"] = baseline.preload_plus_match_s / summary.preload_plus_match_s
+    summary["trial_count"] = runs.groupby(["dataset", "method"]).size()
+    return ResidentBenchmark(runs, summary.reset_index(), pd.concat(traces, ignore_index=True))
+
+
+def quebec_scale_results(suites):
+    """Combine completed Québec timing suites and selected I/O stages."""
+    frames = []
+    for panel, root in suites:
+        runs = pd.read_csv(root / "runs.csv")
+        stages = pd.read_csv(root / "stages.csv")
+        assert runs.status.eq("ok").all()
+        stages = stages.assign(
+            seconds=stages.wall_s.fillna(stages.service_s)
+        )
+        selected = stages.loc[stages.stage.isin([
+            "reference_prepare", "reference_reload", "resident_sample_preload",
+            "sample_loading_remapping", "coordinator_matching_drain",
+        ])]
+        times = selected.pivot(index="run_id", columns="stage", values="seconds")
+        frames.append(runs.merge(times, on="run_id", validate="one_to_one").assign(panel=panel))
+    results = pd.concat(frames, ignore_index=True)
+    results["diploids"] = results.matched_haplotypes // 2
+    results["peak_uss_gib"] = results.window_peak_private_bytes / 1024**3
+    results["focal_percent"] = 100 * results.focal_sites / results.domain_sites
+    full = results.loc[results.method.eq("full_hmm")].set_index(["dataset", "mode"])
+    baseline = full.wall_s.rename("full_hmm_s")
+    results = results.join(baseline, on=["dataset", "mode"])
+    results["speedup_vs_full_hmm"] = results.full_hmm_s / results.wall_s
+    return results.sort_values(["diploids", "mode", "panel"])
+
+
+def quebec_science_inputs(config, cohorts, *, truth):
+    """Use December trees for path and mutation-age validation in all cohorts."""
+    datasets = []
+    for cohort in cohorts:
+        reference = tskit.load(cohort["reference"])
+        positions = reference.sites_position
+        span = [float(positions[0]), float(positions[-1])]
+        with cohort["sample_list"].open(newline="") as stream:
+            identities = [
+                {"source": "samples", "sample_id": sample_id, "ploidy_index": ploidy}
+                for row in csv.reader(stream)
+                for sample_id in row
+                for ploidy in range(2)
+            ]
+        native = tomllib.loads(cohort["native_config"].read_text())
+        recombination_map = native["match"]["sources"]["samples"]["recombination_rate"]
+        run = {
+            "method": "greedy",
+            "stitched": cohort["greedy"],
+            "af_cutoff": cohort["af_cutoff"],
+            "min_region_size_kb": cohort["min_region_size_kb"],
+            "min_focal_region_size": cohort["min_focal_region_size"],
+        }
+        datasets.append({
+            "name": cohort["name"],
+            "cohort": identities,
+            "num_sites": len(positions),
+            "analysis_span_bp": span[1] - span[0],
+            "analysis_extent_bp": span,
+            "truth": truth,
+            "reference": cohort["reference"],
+            "full_hmm": cohort["full_hmm"],
+            "native_config": cohort["native_config"],
+            "recombination_map": recombination_map,
+            "runs": [run],
+        })
+    config["manifest"] = {"datasets": datasets}
+    config["greedy_dating_replacements"] = {
+        dataset["name"]: dataset["runs"][0] for dataset in datasets
+    }
+    config["boundary_masks"] = {cohort["name"]: cohort["mask"] for cohort in cohorts}
+    return config
+
+
+def quebec_date_saved_trees(config: dict) -> pd.DataFrame:
+    """Date each saved Full HMM and Greedy tree with bounded concurrent memory."""
+    settings = {key: config[key] for key in ("mutation_rate", "dating")}
+    rows = []
+    for dataset in config["manifest"]["datasets"]:
+        for run in (None, dataset["runs"][0]):
+            job = DatingJob(config["data_dir"], config["cache_dir"], dataset, run, None, settings)
+            logger.info("Dating %s", job.key)
+            rows.append(perf_scaling_date_tree(job))
+            logger.info("Dated %s", job.key)
+    dated = pd.DataFrame(rows)
+    dated = dated.merge(cohort_table(config)[["dataset", "num_samples"]], on="dataset")
+    dated.to_csv(config["cache_dir"] / "dating_summary.csv", index=False)
+    return dated

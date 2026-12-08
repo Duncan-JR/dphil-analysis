@@ -987,6 +987,7 @@ def plot_age_density(
     age_hexbin_gridsize=65,
     age_maximum_quantile=0.999,
     age_minimum=1,
+    show_cutoff=True,
     cohort_labels={},
     method_colors={"full_hmm": "#555555", "greedy": "#0072B2"},
     method_labels={"full_hmm": "Full HMM", "greedy": "Greedy HMM"},
@@ -1076,7 +1077,7 @@ def plot_age_density(
             )
             if method_colors is not None and method == "greedy":
                 label = f"{method_labels[method]} · {label}"
-            if method in extra_methods:
+            if method in extra_methods or (method_colors is not None and not show_cutoff):
                 label = method_labels[method]
             ax.set(
                 title=f"{_cohort_dataset_label(data, dataset, cohort_labels=cohort_labels)} · {label}",
@@ -8585,4 +8586,200 @@ def plot_conditioning_haplotype_cpu(
         ax.xaxis.set_major_formatter(mticker.EngFormatter(sep=""))
         ax.set(title=label, xlabel="Gap inference sites per haplotype",
                ylabel="Worker CPU time (s)")
+    return figure
+
+
+def plot_method_bars(
+    table, metrics, *, group, group_labels, method_labels, method_colors,
+    figsize, dpi, facet=None, facet_labels=None, tick_rotation=0, y_limits=None,
+):
+    """Compare methods with grouped bars for categorical cohorts or stages."""
+    panels = [(None, table)] if facet is None else [
+        (label, table.loc[table[facet].eq(key)]) for key, label in facet_labels.items()
+    ]
+    nrows, ncols = (1, len(metrics)) if facet is None else (len(metrics), len(panels))
+    fig, axes = plt.subplots(
+        nrows, ncols, squeeze=False, figsize=figsize, dpi=dpi, layout="constrained"
+    )
+    width = 0.75 / len(method_labels)
+    for row, (metric, ylabel) in enumerate(metrics.items()):
+        for col, (title, panel) in enumerate(panels):
+            ax = axes[0, row] if facet is None else axes[row, col]
+            values = panel.pivot(index=group, columns="method", values=metric)
+            values = values.reindex(group_labels).dropna(how="all")
+            positions = np.arange(len(values))
+            for index, (method, label) in enumerate(method_labels.items()):
+                offset = width * (index - (len(method_labels) - 1) / 2)
+                bars = values[method].replace([np.inf, -np.inf], np.nan)
+                ax.bar(
+                    positions + offset, bars, width=width,
+                    color=method_colors[method], label=label,
+                )
+            ax.set_xticks(
+                positions, [group_labels[key] for key in values.index],
+                rotation=tick_rotation, ha="right" if tick_rotation else "center",
+            )
+            ax.set_ylabel(ylabel)
+            if title is not None and row == 0:
+                ax.set_title(title)
+            if y_limits is not None and metric in y_limits:
+                ax.set_ylim(*y_limits[metric])
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside upper center", ncols=len(labels), frameon=False)
+    return fig
+
+
+def plot_cohort_stacks(
+    table, panels, *, cohort_labels, method_labels, colors, figsize, dpi,
+    bar_width=0.65, total_label=None, share_y=True,
+):
+    """Stack method components by cohort, with signed components on either side of zero."""
+    figure, axes = plt.subplots(
+        len(panels), len(cohort_labels), squeeze=False, figsize=figsize,
+        dpi=dpi, layout="constrained",
+    )
+    handles = {}
+    positions = np.arange(len(method_labels))
+    for row, (ylabel, components) in enumerate(panels.items()):
+        for col, (dataset, title) in enumerate(cohort_labels.items()):
+            ax = axes[row, col]
+            values = table.loc[table.dataset.eq(dataset)].set_index("method").loc[list(method_labels)]
+            positive = np.zeros(len(positions))
+            negative = np.zeros(len(positions))
+            for column, label in components.items():
+                heights = values[column].replace([np.inf, -np.inf], np.nan).to_numpy()
+                bottom = np.where(heights < 0, negative, positive)
+                bars = ax.bar(positions, heights, bottom=bottom, width=bar_width, color=colors[label])
+                handles[label] = bars
+                positive += np.maximum(0, heights)
+                negative += np.minimum(0, heights)
+            if total_label is not None:
+                totals = values[list(components)].sum(axis=1, skipna=False)
+                totals = totals.replace([np.inf, -np.inf], np.nan)
+                handles[total_label] = ax.scatter(positions, totals, marker="D", color="black", zorder=3)
+                ax.axhline(0, color="0.4", linewidth=0.7)
+            ax.set(xticks=positions, xticklabels=list(method_labels.values()), ylabel=ylabel)
+            if row == 0:
+                ax.set_title(title)
+        if not share_y:
+            continue
+        low = min(ax.get_ylim()[0] for ax in axes[row])
+        high = max(ax.get_ylim()[1] for ax in axes[row])
+        for ax in axes[row]:
+            ax.set_ylim(low, high)
+    figure.legend(handles.values(), handles.keys(), loc="outside lower center", ncol=len(handles))
+    return figure
+
+
+def plot_resident_performance(
+    benchmark, metrics, *, cohort_labels, method_labels, method_colors, figsize, dpi,
+    log_metrics=(), bar_width=0.32, repeat_marker_size=22,
+):
+    """Compare resident medians and show individual trials on each bar."""
+    figure, axes = plt.subplots(
+        2, 3, figsize=figsize, dpi=dpi, layout="constrained",
+    )
+    positions = np.arange(len(cohort_labels))
+    for ax, (metric, title) in zip(axes.flat, metrics.items(), strict=True):
+        for index, (method, label) in enumerate(method_labels.items()):
+            frame = benchmark.summary.loc[benchmark.summary.method.eq(method)].set_index("dataset")
+            heights = frame.loc[list(cohort_labels), metric]
+            x = positions + (index - 0.5) * bar_width
+            color = method_colors[method]
+            ax.bar(x, heights, bar_width, color=color, alpha=0.75, label=label)
+            for position, dataset in zip(x, cohort_labels, strict=True):
+                trials = benchmark.runs.loc[
+                    benchmark.runs.dataset.eq(dataset) & benchmark.runs.method.eq(method)
+                ]
+                if metric == "speedup":
+                    baseline = benchmark.summary.loc[
+                        benchmark.summary.dataset.eq(dataset) & benchmark.summary.method.eq("full_hmm"),
+                        "wall_s",
+                    ].item()
+                    values = baseline / trials.wall_s
+                else:
+                    values = trials[metric]
+                trial_dots(ax, position, values, color, plot_repeat_marker_size=repeat_marker_size)
+        ax.set_title(title)
+        ax.set_xticks(positions, list(cohort_labels.values()))
+        if metric in log_metrics:
+            ax.set_yscale("log")
+        if metric == "speedup":
+            ax.axhline(1, color="0.4", linewidth=0.7)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc="outside lower center", ncol=len(labels))
+    return figure
+
+
+def plot_resident_memory(
+    traces, *, cohort_labels, method_labels, method_colors, figsize, dpi, marker_size=2,
+):
+    """Show recorded USS samples within each timed window, scaled to elapsed percent."""
+    figure, axes = plt.subplots(
+        1, len(cohort_labels), squeeze=False, figsize=figsize, dpi=dpi, layout="constrained",
+    )
+    handles = {}
+    for ax, (dataset, title) in zip(axes[0], cohort_labels.items(), strict=True):
+        selected = traces.loc[traces.dataset.eq(dataset)]
+        for (method, _), trial in selected.groupby(["method", "trial"], sort=False):
+            line, = ax.plot(
+                trial.elapsed_percent, trial.uss_gib, marker="o", markersize=marker_size,
+                color=method_colors[method], alpha=0.7,
+            )
+            handles[method] = line
+        ax.set(
+            title=title, xlabel="Elapsed resident matching window (%)",
+            ylabel="Sampled USS (GiB)", xlim=(0, 100), ylim=(0, None),
+        )
+    figure.legend(
+        [handles[method] for method in method_labels if method in handles],
+        [label for method, label in method_labels.items() if method in handles],
+        loc="outside lower center", ncol=len(handles),
+    )
+    return figure
+
+
+def plot_parent_agreement_by_region(
+    summary, *, cohort_labels, region_labels, colors, figsize, dpi, bar_width=0.58,
+):
+    """Show conditional parent agreement and its complement in each region."""
+    figure, axes = plt.subplots(
+        1, len(region_labels), figsize=figsize, dpi=dpi, sharey=True,
+        squeeze=False, layout="constrained",
+    )
+    for ax, (region, title) in zip(axes[0], region_labels.items(), strict=True):
+        table = summary.loc[summary.region.eq(region)].set_index("dataset")
+        agreement = table.loc[list(cohort_labels), "agreement_percent"]
+        x = np.arange(len(agreement))
+        bars = ax.bar(x, agreement, bar_width, color=colors["agree"], label="Same parent")
+        ax.bar(
+            x, 100 - agreement, bar_width, bottom=agreement, color=colors["disagree"],
+            label="Different parent",
+        )
+        ax.bar_label(
+            bars, labels=[f"{value:.2f}%" for value in agreement],
+            label_type="center", color="white",
+        )
+        ax.set(title=title, xticks=x, xticklabels=list(cohort_labels.values()), ylim=(0, 100))
+    axes[0, 0].set_ylabel("Inference sites within region (%)")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc="outside lower center", ncol=len(labels))
+    return figure
+
+
+def plot_quebec_scale_wall_times(results, *, labels, colors, figsize, dpi):
+    """Compare the two measured windows across the three Québec cohorts."""
+    figure, axes = plt.subplots(1, 2, figsize=figsize, dpi=dpi, layout="constrained")
+    cohorts = sorted(results.diploids.unique())
+    for ax, (mode, title) in zip(axes, [
+        ("from_reference", "From reference"), ("resident_match", "Resident matching"),
+    ], strict=True):
+        runs = results.loc[results["mode"].eq(mode)]
+        table = runs.pivot(index="diploids", columns="panel", values="wall_s")
+        table = table.reindex(index=cohorts, columns=list(labels))
+        table = table.rename(columns=labels, index=lambda n: f"{n:,}")
+        table.plot.bar(ax=ax, color=list(colors.values()), legend=False, rot=0, logy=True)
+        ax.set(title=title, xlabel="Diploid individuals", ylabel="Wall time (s)")
+    handles, names = axes[0].get_legend_handles_labels()
+    figure.legend(handles, names, loc="outside lower center", ncol=len(names))
     return figure

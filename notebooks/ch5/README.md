@@ -497,3 +497,145 @@ output directory.
 The three new cells ran on `cloudcomp113`. All nine counts matched the
 earlier raw-tree counts, all 12 ARF/TPR comparisons completed, and the three
 new figures were inspected. The batch log is in `../tmp/pt14_arg_r19xnK/`.
+
+## Québec genealogy matching (pt15)
+
+`stitching_pt15_quebec.py` and its paired notebook analyse the completed
+`quebec_test1` run from sibling `tsinfer-match-eval`. The analysis reads
+`data/quebec/test1/diagnostics/quebec_test1/` and
+`data/performance/quebec_test1/` in the matching checkout. The 500- and
+5,000-diploid cohorts are nested subsets of the same simulated chr9q
+genealogy. The eight trials use 171 matching workers and cover from-reference
+and resident-match timing. Saved from-reference trees supply the copying and
+dating analyses. The archived greedy mask supplies focal, gap and seam
+categories for both methods.
+
+Run from the analysis repository root on BMRC after `loadpy` on
+`cloudcomp113`. The saved run uses the existing analysis environment under
+`../tmp/epsilon_testing_20261113/env`. It checks the recorded genotype
+validation, scores paths from the saved edges and terminal mutations, and
+dates the four existing sample trees with tsdate. The dating rate of
+2.35 × 10⁻⁸ per bp per generation is carried over from pt14 as an analysis
+assumption. Age statistics compare both methods on a shared intersection
+with simulation truth within each cohort. Tables, dated trees and PNG/PDF
+figures are under `data/ch5/stitching_pt15_quebec/`.
+
+All five code cells executed on `cloudcomp113`. The paired sources agree and
+all six figures were inspected. Validation checked wall-time totals, copying
+event partitions, log-weight decomposition and age-pair statistics. The
+500- and 5,000-diploid cohorts retain 413,447 and 1,098,138 common mutations,
+respectively. Batch and validation logs are under
+`../tmp/pt15_quebec_yApGyi/`.
+
+### Boundary-only focal coverage follow-up
+
+The previous pt15 version compared Full HMM, original Greedy and boundary-only
+Greedy on the same two Québec chr9q cohorts. The new saved trees are
+`boundary_quality_012/samples_raw.trees` for 500 diploids and
+`boundary_resident_014/samples_raw.trees` for 5,000 diploids, under
+`../tmp/greedy_loop_20261127/artifacts/`. See `experiments.md` in that
+directory for the experimental revision, frozen timing controls and run
+history. Called-allele checks are in `boundary_quality_012/report.json` and
+`confirm_boundary_014.log`. The timing comparison uses the 96-matcher
+controls in `gate_resident_007/` and `gate_cold_007/`.
+
+Run from the repository root after `loadpy` on `cloudcomp113`, using the
+analysis environment described above. The notebook reads completed outputs
+and the two masks in `data/ch5/stitching_pt15_quebec_boundary/`. The masks
+were exported once by replaying focal partitioning from the saved catalog
+and genotype calls in the isolated `zero_rate_probe` checkout. The replay
+command, code and logs are in `../tmp/pt15_boundary_YQvo3B/` (see
+`replay.sh` and `export_masks.py`). No sample matching was rerun. The
+5,000-diploid mask reproduces the 100 kb row of `coverage_012/coverage.json`
+exactly, and both masks reproduce the corresponding trial workload counts.
+
+Coverage is weighted by haplotype × inference site. Switch and mismatch
+stacks use the new focal mask for all three methods. Path scores are
+conditional on inference-interval starts and report paired transition
+and emission log-weight differences against Full HMM. Dating uses the
+same rate and preprocessing as earlier pt15 and intersects finite,
+single-mutation sites with identical alleles across all three methods
+and truth within each cohort. Tables, PNG/PDF figures and dated trees
+are in the boundary output directory. The original pt15 pair is backed
+up in `../tmp/pt15_boundary_YQvo3B/`, and the earlier outputs remain in
+`data/ch5/stitching_pt15_quebec/`.
+
+All five code cells ran successfully on `cloudcomp113`. Validation checked
+the pair, counts and log penalties against the experiment reports, and age
+statistics against the shared mutation counts of 411,563 and 1,092,094.
+All four figures were visually inspected. The execution and validation
+logs are `run.log` and `correct.log` in the task directory above.
+
+### Resident matching comparison
+
+The active pt15 notebook compares Full HMM and Greedy, using the boundary-only
+trees and masks listed above. Switches, mismatches and path weights use the
+same focal partition for both methods. Mutation ages reuse the four dated
+trees from the earlier analysis and recompute the shared mutation intersection
+across both methods and simulation truth.
+
+The earlier resident comparison read `report.json`, `trial.json` and
+`memory_samples.csv` from the following saved trials under
+`../tmp/greedy_loop_20261127/artifacts/`.
+
+| Cohort | Full HMM | Greedy |
+| --- | --- | --- |
+| 500 diploids | `setup_resident_n500` | `boundary_quality_012` |
+| 5,000 diploids | `gate_resident_007/pair_0_full_hmm`, `gate_resident_007/pair_1_full_hmm` | `boundary_resident_012`, `boundary_resident_014` |
+
+All trials used 96 matchers. The 5,000-diploid trials used 16 sample readers.
+At 500 diploids, Full HMM used two sample readers and Greedy used 16. The
+resident matching window follows reference preparation, worker setup and
+sample preload, and includes matching and result drain. The preload + match
+figure also shows the separately measured preload. The notebook covers
+resident wall time, speedup, throughput, first-result latency, average busy
+cores, CPU by stage, native workload, and peak and sampled USS. Per-haplotype
+timings were disabled in the six reports. The approximately 0.5 s memory
+sampling interval provides one observation for the shortest Greedy run.
+
+Run from the repository root on `cloudcomp113` after `loadpy` using the
+existing analysis environment above. No matching jobs were launched.
+The tables and PNG/PDF plots are in `data/ch5/stitching_pt15_quebec_resident/`.
+Preceding notebook versions and scientific outputs are archived. The latest
+backup, execution log and validation log are in `../tmp/pt15_resident_yyUORT/`.
+
+All seven cells ran on `cloudcomp113`. The pair agrees and all nine figures
+were inspected. Validation checked the six archived resident windows and
+memory peaks, speedup arithmetic, copying-event and path-weight totals,
+and the two common mutation sets (411,700 and 1,092,579 sites).
+
+The parent-agreement panels use the same Greedy focal and gap masks. Each
+percentage pools haplotype × inference-site pairs within the cohort and
+region and counts identical reference ancestor IDs. The totals and figure
+are saved as `parent_agreement.csv` and `parent_agreement_by_region.png/pdf`.
+The new cell ran on `cloudcomp113` and its saved plot was inspected. The
+interval counts were checked against dense site-by-site paths for three
+haplotypes per cohort. The paired source, previous notebook outputs and
+validation logs are recorded in `../tmp/pt15_agreement_FEn9fv/`.
+
+The standalone notebook stitching_pt16_quebec compares the 500-, 5,000- and 50,000-diploid
+timing suites at 171 matching workers. The 500- and 5,000-diploid results and
+the 50,000-diploid full HMM control come from
+../tmp/quebec_n50000_20261202_2c154R/repo/data/performance/.
+The 50,000-diploid greedy results come from the 1% grouped run in
+../tmp/quebec_direct_20261204_WVhBHP/repo/data/performance/. That run reused
+one ancestor array across the two timing modes. The original-layout
+50,000-diploid greedy trial was cancelled. The notebook reports sample
+loading and preload separately from the resident matching window.
+
+Original timing CSVs and completion records are archived under
+data/ch5/stitching_pt15_quebec_scale/inputs/. The same output directory holds
+scale_summary.csv and scale_wall_times.png/pdf. The new cell ran on
+cloudcomp113 and the figure was inspected. Earlier notebook outputs are
+preserved. Backups and validation are in ../tmp/pt15_scale_kPDKGx/.
+
+Pt16 also compares the six December resident trials across all three cohorts.
+Their trial specifications, timing results and memory traces are archived in
+`data/ch5/stitching_pt15_quebec_validation/inputs/`. Pt16 uses the saved
+streamed trees for copying-event counts, parent agreement, path weights and
+dating. Parent agreement uses the Greedy focal and gap masks for both methods.
+The 50,000-diploid mask is replayed against the saved inputs and checked against
+the original per-haplotype focal and gap counts. Dating uses the same tsdate
+options and mutation rate as pt15. Pt16 writes its validation tables, figures
+and dated trees to
+`data/ch5/stitching_pt16_quebec/`.
